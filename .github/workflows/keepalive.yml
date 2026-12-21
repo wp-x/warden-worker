@@ -1,0 +1,48 @@
+name: Keep Scheduled Workflows Alive
+
+permissions:
+  contents: write
+
+on:
+  schedule:
+    # Run on the 1st of every month at 03:00 UTC (well within GitHub's 60-day inactivity limit)
+    - cron: "0 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force an empty keepalive commit even if repo was recently active"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  keepalive:
+    name: Keep Repository Active
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Create empty keepalive commit if needed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          LAST_COMMIT_TS=$(git log -1 --format=%ct)
+          NOW_TS=$(date +%s)
+          AGE_DAYS=$(( (NOW_TS - LAST_COMMIT_TS) / 86400 ))
+          echo "Last commit was ${AGE_DAYS} day(s) ago."
+
+          if [ "${AGE_DAYS}" -lt 25 ] && ! { [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_FORCE}" = "true" ]; }; then
+            echo "Repository was active within the last 25 days; skipping keepalive commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keep scheduled workflows active [skip ci]"
+          git push origin HEAD:main
+          echo "✅ Keepalive empty commit pushed to main (with [skip ci])."
