@@ -4,6 +4,7 @@ use axum::{
     Json,
 };
 use glob_match::glob_match;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -12,11 +13,12 @@ use worker::{D1PreparedStatement, Env};
 use crate::d1_query;
 
 use super::{
-    enforce_ip_rate_limit, get_batch_size, server_password_iterations, two_factor_enabled,
+    api_key_enabled, enforce_ip_rate_limit, get_batch_size, server_password_iterations,
+    two_factor_enabled,
 };
 use crate::{
     auth::Claims,
-    crypto::{generate_salt, hash_password_for_storage},
+    crypto::{generate_api_key, generate_salt, hash_password_for_storage},
     db,
     error::AppError,
     handlers::{attachments, sends},
@@ -126,6 +128,20 @@ fn validate_rotation_metadata(
     }
 
     Ok(())
+}
+
+fn validate_user_key_id(key_id: &str) -> Result<(), AppError> {
+    if key_id.len() == 32
+        && key_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Ok(());
+    }
+
+    Err(AppError::BadRequest(
+        "User key ID must be 32 lowercase hexadecimal characters".to_string(),
+    ))
 }
 
 #[worker::send]
@@ -271,6 +287,7 @@ pub async fn register(
         key: user_symmetric_key,
         private_key: payload.user_asymmetric_keys.encrypted_private_key,
         public_key: payload.user_asymmetric_keys.public_key,
+        key_id: None,
         kdf_type,
         kdf_iterations,
         kdf_memory,
@@ -279,6 +296,8 @@ pub async fn register(
         equivalent_domains: "[]".to_string(),
         excluded_globals: "[]".to_string(),
         totp_recover: None,
+        // Generated on demand from Settings > Security > Keys, not at registration.
+        api_key: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -685,6 +704,10 @@ pub async fn post_rotatekey(
     State(env): State<Arc<Env>>,
     Json(payload): Json<RotateKeyRequest>,
 ) -> Result<Json<Value>, AppError> {
+    if let Some(key_id) = payload.new_user_key_id.as_deref() {
+        validate_user_key_id(key_id)?;
+    }
+
     let db = db::get_db(&env)?;
     let user_id = &claims.sub;
     let batch_size = get_batch_size(&env);
@@ -931,14 +954,17 @@ pub async fn post_rotatekey(
         (None, None)
     };
 
-    // Update user record with new keys and password
+    // Replace the old key ID with the new key, clearing it if the client did not send one.
     d1_query!(
         &db,
-        "UPDATE users SET master_password_hash = ?1, password_salt = ?2, password_iterations = ?3, key = ?4, private_key = ?5, kdf_type = ?6, kdf_iterations = ?7, kdf_memory = ?8, kdf_parallelism = ?9, security_stamp = ?10, updated_at = ?11 WHERE id = ?12",
+        "UPDATE users SET master_password_hash = ?1, password_salt = ?2, password_iterations = ?3,
+         key = ?4, key_id = ?5, private_key = ?6, kdf_type = ?7, kdf_iterations = ?8,
+         kdf_memory = ?9, kdf_parallelism = ?10, security_stamp = ?11, updated_at = ?12 WHERE id = ?13",
         new_hashed_password,
         new_salt,
         password_iterations,
         unlock_data.master_key_encrypted_user_key,
+        payload.new_user_key_id,
         payload.account_keys.user_key_encrypted_account_private_key,
         unlock_data.kdf_type,
         unlock_data.kdf_iterations,
@@ -955,6 +981,45 @@ pub async fn post_rotatekey(
     notifications::publish_user_logout((*env).clone(), claims.sub, now, Some(claims.device));
 
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserKeyIdData {
+    user_key_id: String,
+}
+
+/// POST /accounts/key-management/user-key-id - Save the client's user key ID.
+#[worker::send]
+pub async fn post_user_key_id(
+    claims: Claims,
+    State(env): State<Arc<Env>>,
+    Json(payload): Json<UserKeyIdData>,
+) -> Result<StatusCode, AppError> {
+    validate_user_key_id(&payload.user_key_id)?;
+
+    let db = db::get_db(&env)?;
+    let now = db::now_string();
+    let updated_key_id = d1_query!(
+        &db,
+        "UPDATE users SET key_id = ?1, updated_at = ?2
+         WHERE id = ?3 AND (key_id IS NULL OR key_id = ?1) RETURNING key_id",
+        payload.user_key_id,
+        now,
+        claims.sub
+    )
+    .map_err(|_| AppError::Database)?
+    .first::<String>(Some("key_id"))
+    .await?;
+
+    if updated_key_id.as_deref() == Some(payload.user_key_id.as_str()) {
+        return Ok(StatusCode::OK);
+    }
+
+    Err(AppError::api_json(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"error": "User key ID is already set"}),
+    ))
 }
 
 /// POST /accounts/kdf - Change KDF settings (PBKDF2 <-> Argon2id)
@@ -1108,4 +1173,99 @@ pub async fn post_sstamp(
     notifications::publish_user_logout((*env).clone(), claims.sub, now, None);
 
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct StoredApiKey {
+    api_key: String,
+    updated_at: String,
+}
+
+async fn update_api_key(
+    claims: Claims,
+    env: Arc<Env>,
+    payload: PasswordOrOtpData,
+    rotate: bool,
+) -> Result<Json<Value>, AppError> {
+    let db = db::get_db(&env)?;
+    let user_id = &claims.sub;
+
+    let user: User = db
+        .prepare("SELECT * FROM users WHERE id = ?1")
+        .bind(&[user_id.clone().into()])?
+        .first(None)
+        .await
+        .map_err(|_| AppError::Database)?
+        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    // Require master password hash (OTP not supported)
+    let provided_hash = payload
+        .master_password_hash
+        .ok_or_else(|| AppError::BadRequest("Missing master password hash".to_string()))?;
+
+    let verification = user.verify_master_password(&provided_hash).await?;
+    if !verification.is_valid() {
+        return Err(AppError::BadRequest("Invalid password".to_string()));
+    }
+
+    let existing_key = user.api_key.filter(|api_key| !api_key.is_empty());
+    let (api_key, updated_at) = if !api_key_enabled(&env) {
+        (None, user.updated_at)
+    } else if !rotate && existing_key.is_some() {
+        (existing_key, user.updated_at)
+    } else {
+        let new_key = generate_api_key()?;
+        // Decide whether to keep the current key on the row being updated. Another first
+        // view may have saved a key since this request read the user.
+        let stored_key = d1_query!(
+            &db,
+            "UPDATE users
+             SET api_key = CASE WHEN ?4 OR NULLIF(api_key, '') IS NULL THEN ?1 ELSE api_key END,
+                 updated_at = CASE WHEN ?4 OR NULLIF(api_key, '') IS NULL THEN ?2 ELSE updated_at END
+             WHERE id = ?3
+             RETURNING api_key, updated_at",
+            new_key,
+            db::now_string(),
+            user_id,
+            i32::from(rotate),
+        )
+        .map_err(|_| AppError::Database)?
+        .first::<StoredApiKey>(None)
+        .await?
+        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+        (Some(stored_key.api_key), stored_key.updated_at)
+    };
+
+    // Same lenient parsing as `revision_date`: a legacy row with an unexpected timestamp
+    // format should not fail the whole request.
+    let revision_date = chrono::DateTime::parse_from_rfc3339(&updated_at)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now())
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
+    Ok(Json(json!({
+        "apiKey": api_key,
+        "revisionDate": revision_date,
+        "object": "apiKey",
+    })))
+}
+
+/// POST /api/accounts/api-key - Returns the personal API key, generating it on first view
+#[worker::send]
+pub async fn api_key(
+    claims: Claims,
+    State(env): State<Arc<Env>>,
+    Json(payload): Json<PasswordOrOtpData>,
+) -> Result<Json<Value>, AppError> {
+    update_api_key(claims, env, payload, false).await
+}
+
+/// POST /api/accounts/rotate-api-key - Replaces the personal API key with a fresh one
+#[worker::send]
+pub async fn rotate_api_key(
+    claims: Claims,
+    State(env): State<Arc<Env>>,
+    Json(payload): Json<PasswordOrOtpData>,
+) -> Result<Json<Value>, AppError> {
+    update_api_key(claims, env, payload, true).await
 }

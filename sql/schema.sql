@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS users (
     key TEXT NOT NULL, -- The encrypted symmetric key
     private_key TEXT NOT NULL, -- encrypted asymmetric private_key
     public_key TEXT NOT NULL, -- asymmetric public_key
+    key_id TEXT, -- Client-generated identifier for the user's encryption key
     kdf_type INTEGER NOT NULL DEFAULT 0, -- 0 for PBKDF2, 1 for Argon2id
     kdf_iterations INTEGER NOT NULL DEFAULT 600000,
     kdf_memory INTEGER, -- Argon2 memory parameter in MB (15-1024), NULL for PBKDF2
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS users (
     equivalent_domains TEXT NOT NULL DEFAULT '[]', -- JSON: Vec<Vec<String>>
     excluded_globals TEXT NOT NULL DEFAULT '[]', -- JSON: Vec<i32> (reserved for future global groups)
     totp_recover TEXT, -- Recovery code for 2FA
+    api_key TEXT, -- Personal API key for the `client_credentials` grant (NULL until requested)
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

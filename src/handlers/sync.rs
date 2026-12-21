@@ -13,13 +13,12 @@ use crate::{
     models::{
         folder::{Folder, FolderResponse},
         sync::Profile,
-        user::User,
+        user::{User, UserDecryption},
     },
 };
 
 use ciphers::RawJson;
 use serde::Deserialize;
-use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
 pub struct SyncQuery {
@@ -47,28 +46,12 @@ pub async fn get_sync_data(
 
     let two_factor_enabled = two_factor_enabled(&db, &user_id).await?;
 
-    let has_master_password = !user.master_password_hash.is_empty();
+    let user_decryption = UserDecryption::for_user(&user);
+    let has_master_password = user_decryption.has_master_password();
+    let user_decryption_json =
+        serde_json::to_string(&user_decryption).map_err(|_| AppError::Internal)?;
     let equivalent_domains = user.equivalent_domains.clone();
     let excluded_globals = user.excluded_globals.clone();
-    let master_password_unlock = if has_master_password {
-        // Mirrors vaultwarden's `ciphers::sync` casing (lower camelCase).
-        // We don't support SSO, so this is always derived from the current user record.
-        json!({
-            "kdf": {
-                "kdfType": user.kdf_type,
-                "iterations": user.kdf_iterations,
-                "memory": user.kdf_memory,
-                "parallelism": user.kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "masterKeyEncryptedUserKey": user.key,
-            "masterKeyWrappedUserKey": user.key,
-            "salt": user.email
-        })
-    } else {
-        Value::Null
-    };
 
     // Fetch folders
     let folders_db: Vec<Folder> = db
@@ -91,12 +74,6 @@ pub async fn get_sync_data(
     profile.status = if has_master_password { 0 } else { 1 };
     let profile_json = serde_json::to_string(&profile).map_err(|_| AppError::Internal)?;
     let folders_json = serde_json::to_string(&folders).map_err(|_| AppError::Internal)?;
-
-    // Build response JSON via string concatenation (ciphers already raw JSON)
-    let user_decryption_json = serde_json::to_string(&json!({
-        "masterPasswordUnlock": master_password_unlock
-    }))
-    .map_err(|_| AppError::Internal)?;
 
     const DEFAULT_SYNC_RESPONSE_PREALLOC_BYTES: usize = 1024 * 1024;
 
